@@ -3,6 +3,9 @@ const state = {
   selected: new Map(),
   lastPreflight: null,
   activeSessionId: null,
+  expandedNodes: new Set(),
+  treeInitialized: false,
+  pollTimer: null,
 };
 
 function fmtBytes(bytes) {
@@ -51,73 +54,94 @@ document.querySelectorAll(".tab").forEach((btn) => {
   });
 });
 
-async function loadScan(force = false) {
-  const incOpt = document.getElementById("chk-include-optional").checked;
-  const tbody = document.getElementById("scanner-tbody");
-  const badge = document.getElementById("platform-badge");
-  const startedAt = Date.now();
-  // 已有结果时不要清空表格：扫描期间继续展示旧数据，只在角标上提示进度
-  if (!state.scanReport) {
-    tbody.innerHTML = `<tr><td colspan="6" class="empty-cell" id="scan-progress">正在扫描本地 AI Agent 存储目录...</td></tr>`;
-  }
-
-  const timer = setInterval(() => {
-    const secs = Math.round((Date.now() - startedAt) / 1000);
-    const cell = document.getElementById("scan-progress");
-    if (cell) {
-      cell.textContent = `正在扫描本地 AI Agent 存储目录... 已用时 ${secs}s`;
-    }
-    if (badge) {
-      badge.textContent = `正在盘点... ${secs}s`;
-    }
-  }, 1000);
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 180000);
-  try {
-    const url = `/api/scan?include_optional=${incOpt}${force ? "&refresh=true" : ""}`;
-    const report = await api(url, { signal: controller.signal });
-    applyReport(report);
-    if (report.stale) {
-      // 展示的是上次快照，后台正在重扫；轮询直到拿到新结果
-      pollFreshScan();
-    }
-  } catch (err) {
-    const msg = err.name === "AbortError"
-      ? "扫描超时（超过 180 秒），请稍后重试"
-      : err.message;
-    if (state.scanReport) {
-      // 已有快照结果在展示，不要用错误信息覆盖掉可用的数据
-      showToast(`刷新失败：${msg}`);
-    } else {
-      tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">扫描失败: ${esc(msg)}</td></tr>`;
-      if (badge) {
-        badge.textContent = "检测环境失败";
-      }
-    }
-  } finally {
-    clearInterval(timer);
-    clearTimeout(timeout);
+function stopScanPoll() {
+  if (state.pollTimer) {
+    clearTimeout(state.pollTimer);
+    state.pollTimer = null;
   }
 }
 
-function applyReport(report) {
+async function loadScan(force = false) {
+  stopScanPoll();
+  const incOpt = document.getElementById("chk-include-optional").checked;
+  const tbody = document.getElementById("scanner-tbody");
+  const badge = document.getElementById("platform-badge");
+
+  if (!state.scanReport) {
+    tbody.innerHTML = `<tr><td colspan="6" class="empty-cell"><span class="spinner"></span> 正在探测本地 AI Agent 存储目录...</td></tr>`;
+  }
+
+  try {
+    const url = `/api/scan?include_optional=${incOpt}&progressive=true${force ? "&refresh=true" : ""}`;
+    const report = await api(url);
+    applyReport(report, !force);
+    if (report.in_progress || report.stale) {
+      scheduleScanPoll(0);
+    }
+  } catch (err) {
+    const msg = err.message || "请求失败";
+    if (state.scanReport) {
+      showToast(`刷新失败：${msg}`);
+    } else {
+      tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">扫描失败: ${esc(msg)}</td></tr>`;
+      if (badge) badge.textContent = "检测环境失败";
+    }
+  }
+}
+
+function scheduleScanPoll(attempt) {
+  stopScanPoll();
+  if (attempt > 120) return;
+  state.pollTimer = setTimeout(async () => {
+    const incOpt = document.getElementById("chk-include-optional").checked;
+    try {
+      const report = await api(`/api/scan?include_optional=${incOpt}&progressive=true`);
+      applyReport(report, true);
+      if (report.in_progress || report.stale) {
+        scheduleScanPoll(attempt + 1);
+      }
+    } catch (_) {
+      scheduleScanPoll(attempt + 1);
+    }
+  }, 1500);
+}
+
+function applyReport(report, preserveSelection = false) {
   state.scanReport = report;
-  state.selected.clear();
+  if (!preserveSelection) {
+    state.selected.clear();
+  }
+  if (!state.treeInitialized && Array.isArray(report.tools)) {
+    report.tools.forEach((t) => {
+      if (t.exists) state.expandedNodes.add(t.id);
+    });
+    state.treeInitialized = true;
+  }
   updateSelectionUI();
 
   const badge = document.getElementById("platform-badge");
   const detected = report.tools.filter((t) => t.exists).length;
-  document.getElementById("kpi-logical").textContent = fmtBytes(report.total_logical_bytes);
-  document.getElementById("kpi-disk").textContent = fmtBytes(report.total_disk_bytes);
+  const isScanning = Boolean(report.in_progress);
+  const allStillLoading = isScanning && report.skeleton && report.total_logical_bytes === 0;
+
+  document.getElementById("kpi-logical").textContent = allStillLoading ? "盘点中..." : fmtBytes(report.total_logical_bytes);
+  document.getElementById("kpi-disk").textContent = allStillLoading ? "盘点中..." : fmtBytes(report.total_disk_bytes);
   const saved = Math.max(0, report.total_logical_bytes - report.total_disk_bytes);
-  document.getElementById("kpi-saved-ntfs").textContent = `当前压缩已省 ${fmtBytes(saved)}`;
-  document.getElementById("kpi-reclaimable").textContent = fmtBytes(report.total_reclaimable_sqlite_bytes);
+  document.getElementById("kpi-saved-ntfs").textContent = allStillLoading
+    ? "正在统计大目录占用..."
+    : `当前压缩已省 ${fmtBytes(saved)}`;
+  document.getElementById("kpi-reclaimable").textContent = allStillLoading
+    ? "--"
+    : fmtBytes(report.total_reclaimable_sqlite_bytes);
   document.getElementById("kpi-tools-count").textContent = `已检测到 ${detected} / ${report.tools.length} 个工具目录`;
 
-  if (report.stale) {
+  if (isScanning) {
+    const doneCount = report.tools.filter((t) => t.exists && !t.scanning).length;
+    badge.innerHTML = `<span class="spinner"></span> 正在盘点 (${doneCount}/${detected}) · ${esc(report.platform)}`;
+    badge.title = "大目录已先展示，正在逐个盘点精确体积";
+  } else if (report.stale) {
     const when = report.snapshot_saved_at ? new Date(report.snapshot_saved_at).toLocaleString() : "上次";
-    badge.textContent = `${report.platform} · ${when} 的快照 · 后台刷新中`;
+    badge.innerHTML = `<span class="spinner"></span> ${esc(report.platform)} · ${esc(when)} 快照 · 后台刷新中`;
     badge.title = "已先显示上次扫描结果，正在后台重新盘点";
   } else {
     badge.textContent = `${report.platform} · ${report.hostname}`;
@@ -127,21 +151,16 @@ function applyReport(report) {
   renderScannerTree(report.tools);
 }
 
-async function pollFreshScan(attempt = 0) {
-  // 后台重扫通常十几到几十秒，轮询一次拿新结果；超过约 2 分钟则放弃，保留快照展示
-  if (attempt > 30) return;
-  await new Promise((r) => setTimeout(r, 4000));
-  const incOpt = document.getElementById("chk-include-optional").checked;
-  try {
-    const report = await api(`/api/scan?include_optional=${incOpt}`);
-    if (!report.stale) {
-      applyReport(report);
-      return;
+function collectExpandableIds(tools) {
+  const ids = [];
+  function walk(node) {
+    if (node.children && node.children.length > 0) {
+      ids.push(node.id);
+      node.children.forEach(walk);
     }
-  } catch (_) {
-    // 网络抖动或服务忙碌时继续轮询
   }
-  pollFreshScan(attempt + 1);
+  tools.forEach(walk);
+  return ids;
 }
 
 function renderScannerTree(tools) {
@@ -149,9 +168,15 @@ function renderScannerTree(tools) {
   const rows = [];
 
   function pushNode(node, depth) {
+    const hasChildren = Array.isArray(node.children) && node.children.length > 0;
+    const isExpanded = state.expandedNodes.has(node.id);
+    const isScanning = Boolean(node.scanning);
     const indentClass = depth === 1 ? "indent-1" : depth >= 2 ? "indent-2" : "";
+    const rowClass = depth === 0 ? "tree-row-tool" : depth === 1 ? "tree-row-subdir" : "tree-row-file";
     const defaultStrat = node.is_sqlite && node.sqlite_health && node.sqlite_health.reclaimable_bytes > 0
       ? "sqlite_vacuum" : "ntfs_compress";
+    const savedSel = state.selected.get(node.path);
+    const currentStrat = savedSel ? savedSel.strategy : defaultStrat;
 
     const badges = [];
     if (!node.exists) badges.push(`<span class="badge badge-neutral">未检测到</span>`);
@@ -169,36 +194,75 @@ function renderScannerTree(tools) {
 
     const strategySelect = node.exists ? `
       <select class="select strategy-sel" data-path="${esc(node.path)}">
-        <option value="ntfs_compress" ${defaultStrat === "ntfs_compress" ? "selected" : ""}>NTFS 透明压缩 (可逆)</option>
-        ${node.is_sqlite ? `<option value="sqlite_vacuum" ${defaultStrat === "sqlite_vacuum" ? "selected" : ""}>SQLite 原地 VACUUM</option>` : ""}
-        ${node.ntfs_compressed ? `<option value="ntfs_decompress">NTFS 解压还原</option>` : ""}
+        <option value="ntfs_compress" ${currentStrat === "ntfs_compress" ? "selected" : ""}>NTFS 透明压缩 (可逆)</option>
+        ${node.is_sqlite ? `<option value="sqlite_vacuum" ${currentStrat === "sqlite_vacuum" ? "selected" : ""}>SQLite 原地 VACUUM</option>` : ""}
+        ${node.ntfs_compressed ? `<option value="ntfs_decompress" ${currentStrat === "ntfs_decompress" ? "selected" : ""}>NTFS 解压还原</option>` : ""}
       </select>` : `<span class="muted">--</span>`;
 
+    const toggleHtml = hasChildren
+      ? `<button type="button" class="tree-toggle" data-node-id="${esc(node.id)}" title="${isExpanded ? "折叠" : "展开"}">${isExpanded ? "▾" : "▸"}</button>`
+      : `<span class="tree-toggle-placeholder"></span>`;
+
+    const countBadge = hasChildren && !isScanning
+      ? `<span class="badge badge-neutral">${node.children.length} 项</span>`
+      : "";
+
+    const loadingBadge = isScanning
+      ? `<span class="loading-pill"><span class="spinner"></span> 盘点中</span>`
+      : "";
+
+    const logicalText = !node.exists
+      ? "--"
+      : (isScanning && !node.logical_bytes ? `<span class="muted"><span class="spinner"></span></span>` : fmtBytes(node.logical_bytes));
+    const diskText = !node.exists
+      ? "--"
+      : (isScanning && !node.disk_bytes ? `<span class="muted"><span class="spinner"></span></span>` : fmtBytes(node.disk_bytes));
+
     rows.push(`
-      <tr>
+      <tr class="${rowClass}" data-node-id="${esc(node.id)}">
         <td>
-          ${node.exists ? `<input type="checkbox" class="row-chk" data-path="${esc(node.path)}" data-tool="${esc(node.tool_id)}" data-name="${esc(node.name)}" />` : ""}
+          ${node.exists ? `<input type="checkbox" class="row-chk" data-path="${esc(node.path)}" data-tool="${esc(node.tool_id)}" data-name="${esc(node.name)}" ${savedSel ? "checked" : ""} />` : ""}
         </td>
         <td class="${indentClass}">
-          <div class="node-name">
-            <strong>${depth === 0 ? "📦 " : depth === 1 ? "📁 " : "📄 "}${esc(node.name)}</strong>
-            <span class="node-path">${esc(node.path)}</span>
+          <div class="tree-cell">
+            ${toggleHtml}
+            <div class="node-name">
+              <div class="node-title-line">
+                <strong>${depth === 0 ? "📦 " : depth === 1 ? "📁 " : "📄 "}${esc(node.name)}</strong>
+                ${countBadge}
+                ${loadingBadge}
+              </div>
+              <span class="node-path">${esc(node.path)}</span>
+            </div>
           </div>
         </td>
-        <td>${node.exists ? fmtBytes(node.logical_bytes) : "--"}</td>
-        <td>${node.exists ? fmtBytes(node.disk_bytes) : "--"}</td>
+        <td class="size-cell">${logicalText}</td>
+        <td class="size-cell">${diskText}</td>
         <td>${badges.join(" ")}</td>
         <td>${strategySelect}</td>
       </tr>
     `);
 
-    if (node.children && node.children.length) {
+    if (hasChildren && isExpanded) {
       node.children.forEach((child) => pushNode(child, depth + 1));
     }
   }
 
   tools.forEach((t) => pushNode(t, 0));
   tbody.innerHTML = rows.join("") || `<tr><td colspan="6" class="empty-cell">无数据</td></tr>`;
+
+  tbody.querySelectorAll(".tree-toggle").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const id = btn.dataset.nodeId;
+      if (state.expandedNodes.has(id)) {
+        state.expandedNodes.delete(id);
+      } else {
+        state.expandedNodes.add(id);
+      }
+      renderScannerTree(state.scanReport ? state.scanReport.tools : tools);
+    });
+  });
 
   tbody.querySelectorAll(".row-chk").forEach((chk) => {
     chk.addEventListener("change", () => {
@@ -295,7 +359,7 @@ async function runOptimization(dryRun) {
     document.getElementById("preflight-modal").classList.add("hidden");
     renderDiffBanner(diff);
     showToast(dryRun ? "Dry-Run 演练完成" : `优化完成，共节省 ${fmtBytes(diff.total_saved_disk_bytes)}`);
-    await loadScan();
+    await loadScan(true);
   } catch (err) {
     showToast(`执行失败: ${err.message}`);
   }
@@ -366,7 +430,7 @@ async function loadHistory() {
           });
           showToast("已执行 NTFS 解压还原");
           loadHistory();
-          loadScan();
+          loadScan(true);
         } catch (err) {
           showToast(`撤销失败: ${err.message}`);
         }
@@ -477,7 +541,7 @@ async function loadArchiveList() {
 async function openSession(sessionId) {
   state.activeSessionId = sessionId;
   const bodyEl = document.getElementById("reader-body");
-  bodyEl.innerHTML = `<div class="empty-cell">正在解压消息上下文...</div>`;
+  bodyEl.innerHTML = `<div class="empty-cell"><span class="spinner"></span> 正在解压消息上下文...</div>`;
   try {
     const detail = await api(`/api/archive/session?id=${encodeURIComponent(sessionId)}`);
     document.getElementById("reader-title").textContent = detail.title;
@@ -500,7 +564,20 @@ async function openSession(sessionId) {
 }
 
 document.getElementById("btn-rescan").addEventListener("click", () => loadScan(true));
-document.getElementById("chk-include-optional").addEventListener("change", loadScan);
+document.getElementById("chk-include-optional").addEventListener("change", () => {
+  state.treeInitialized = false;
+  loadScan(false);
+});
+document.getElementById("btn-expand-all").addEventListener("click", () => {
+  if (!state.scanReport) return;
+  collectExpandableIds(state.scanReport.tools).forEach((id) => state.expandedNodes.add(id));
+  renderScannerTree(state.scanReport.tools);
+});
+document.getElementById("btn-collapse-all").addEventListener("click", () => {
+  if (!state.scanReport) return;
+  state.expandedNodes.clear();
+  renderScannerTree(state.scanReport.tools);
+});
 document.getElementById("btn-clear-sel").addEventListener("click", () => {
   state.selected.clear();
   document.querySelectorAll(".row-chk").forEach((c) => (c.checked = false));

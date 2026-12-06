@@ -55,6 +55,30 @@ class TestPhase3Archive(unittest.TestCase):
             self.assertIn("## User", md)
             self.assertIn("## Assistant", md)
 
+    def test_zstd_record_fallback_to_fts_when_zstd_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = create_mock_workspace(Path(tmp))
+            store = ArchiveStore(cfg.archive_db_path)
+            ArchiveSyncEngine(cfg, store=store).sync()
+
+            browsed = ArchiveSearchEngine(store).browse_sessions(tool_id="cursor")
+            sid = browsed["items"][0]["session_id"]
+
+            with store._session() as con:
+                con.execute("UPDATE messages SET codec = 'zstd', content_blob = X'28B52FFD' WHERE session_id = ?;", (sid,))
+
+            original_decompress = store.codec.decompress
+
+            def _raise_missing_zstd(blob: bytes, codec: str, dict_bytes=None) -> str:
+                if codec in ("zstd", "zstd+dict"):
+                    raise RuntimeError("该记录使用 Zstd 压缩，请先安装 zstandard: pip install zstandard")
+                return original_decompress(blob, codec, dict_bytes=dict_bytes)
+
+            store.codec.decompress = _raise_missing_zstd  # type: ignore[method-assign]
+            msgs = store.read_session_messages(sid)
+            self.assertGreaterEqual(len(msgs), 2)
+            self.assertTrue(any("state.vscdb" in m.content for m in msgs))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import mimetypes
 import os
@@ -19,7 +20,7 @@ from typing import Any, Dict, List, Optional
 from .archive import ArchiveSearchEngine, ArchiveStore, ArchiveSyncEngine
 from .config import AgentVaultConfig
 from .diff_store import DiffStore
-from .models import OptimizationTarget
+from .models import AssetNode, OptimizationTarget
 from .optimizer import InPlaceOptimizer, PreflightBlockedError
 from .scanner import AssetScanner
 
@@ -37,6 +38,18 @@ def _resolve_web_dir() -> Path:
 WEB_DIR = _resolve_web_dir()
 
 
+def _mark_tree_scanning(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """复制工具树并给所有已存在的工具与核心子目录打上 scanning 标记."""
+    cloned = copy.deepcopy(tools)
+    for tool in cloned:
+        if tool.get("exists"):
+            tool["scanning"] = True
+            for child in tool.get("children") or []:
+                if child.get("exists") and child.get("node_type") == "subdir":
+                    child["scanning"] = True
+    return cloned
+
+
 class AgentVaultService:
     """聚合四大模块的服务层容器."""
 
@@ -49,25 +62,91 @@ class AgentVaultService:
         self.sync_engine = ArchiveSyncEngine(self.config, store=self.archive_store)
         self.search_engine = ArchiveSearchEngine(self.archive_store)
         self._scan_lock = threading.Lock()
+        self._progress_lock = threading.Lock()
         self._scan_cache: Optional[Dict[str, Any]] = None
+        self._scan_progress: Optional[Dict[str, Any]] = None
+        self._scan_progress_opt: Optional[bool] = None
         self._refresh_thread: Optional[threading.Thread] = None
         self._scan_started_at = 0.0
         self._scan_completed_at = 0.0
 
-    def _run_scan(self, include_optional: bool) -> Dict[str, Any]:
-        """真正执行一次全量扫描，写入内存缓存与磁盘快照."""
+    def _init_progress_state(
+        self,
+        include_optional: bool,
+        base_report: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        if base_report is not None and isinstance(base_report.get("tools"), list):
+            progress = copy.deepcopy(base_report)
+            progress["tools"] = _mark_tree_scanning(progress["tools"])
+            progress["in_progress"] = True
+            progress["stale"] = True
+            return progress
+        skeleton = self.scanner.discover_skeleton(include_optional=include_optional)
+        skeleton["stale"] = True
+        return skeleton
+
+    def _run_scan(
+        self,
+        include_optional: bool,
+        seed_progress: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         started = time.monotonic()
         self._scan_started_at = started
-        report = self.scanner.scan_all(include_optional=include_optional).to_dict()
-        report["duration_seconds"] = round(time.monotonic() - started, 2)
-        self._scan_cache = {
-            "expires_at": time.monotonic() + max(0, int(self.config.scan_cache_ttl_seconds)),
-            "include_optional": include_optional,
-            "report": report,
-        }
-        self._save_snapshot(include_optional, report)
-        self._scan_completed_at = time.monotonic()
-        return report
+
+        with self._progress_lock:
+            if seed_progress is not None:
+                self._scan_progress = seed_progress
+            elif self._scan_progress is None or self._scan_progress_opt != include_optional:
+                self._scan_progress = self._init_progress_state(include_optional)
+            self._scan_progress_opt = include_optional
+
+        done_reclaimable: Dict[str, int] = {}
+
+        def _on_tool_done(node: AssetNode, reclaimable: int) -> None:
+            node_dict = node.to_dict()
+            node_dict["scanning"] = False
+            for child in node_dict.get("children") or []:
+                child["scanning"] = False
+            done_reclaimable[node.tool_id] = reclaimable
+
+            with self._progress_lock:
+                prog = self._scan_progress
+                if prog is None:
+                    return
+                tools = prog.get("tools") or []
+                replaced = False
+                for idx, existing in enumerate(tools):
+                    if existing.get("tool_id") == node.tool_id:
+                        tools[idx] = node_dict
+                        replaced = True
+                        break
+                if not replaced:
+                    tools.append(node_dict)
+                prog["tools"] = tools
+                prog["total_logical_bytes"] = sum(int(t.get("logical_bytes") or 0) for t in tools)
+                prog["total_disk_bytes"] = sum(int(t.get("disk_bytes") or 0) for t in tools)
+                prog["total_reclaimable_sqlite_bytes"] = sum(done_reclaimable.values())
+                prog["in_progress"] = any(t.get("scanning") for t in tools)
+
+        try:
+            report = self.scanner.scan_all(
+                include_optional=include_optional,
+                on_tool_done=_on_tool_done,
+            ).to_dict()
+            report["duration_seconds"] = round(time.monotonic() - started, 2)
+            report["in_progress"] = False
+            self._scan_cache = {
+                "expires_at": time.monotonic() + max(0, int(self.config.scan_cache_ttl_seconds)),
+                "include_optional": include_optional,
+                "report": report,
+            }
+            self._save_snapshot(include_optional, report)
+            self._scan_completed_at = time.monotonic()
+            return report
+        finally:
+            with self._progress_lock:
+                self._scan_progress = None
+                self._scan_progress_opt = None
 
     def _save_snapshot(self, include_optional: bool, report: Dict[str, Any]) -> None:
         payload = {
@@ -81,7 +160,6 @@ class AgentVaultService:
             tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             os.replace(tmp, path)
         except OSError:
-            # 快照只是加速手段，写失败不影响主流程
             pass
 
     def _load_snapshot(self, include_optional: bool) -> Optional[Dict[str, Any]]:
@@ -100,29 +178,40 @@ class AgentVaultService:
         report["snapshot_saved_at"] = payload.get("saved_at")
         return report
 
-    def _start_background_refresh(self, include_optional: bool) -> None:
-        """后台静默重扫；同一时刻只保留一个刷新线程."""
-        if self._refresh_thread is not None and self._refresh_thread.is_alive():
-            return
+    def _start_background_refresh(
+        self,
+        include_optional: bool,
+        seed_report: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        with self._progress_lock:
+            if (
+                self._refresh_thread is not None
+                and self._refresh_thread.is_alive()
+                and self._scan_progress is not None
+                and self._scan_progress_opt == include_optional
+            ):
+                return copy.deepcopy(self._scan_progress)
+
+            seed = self._init_progress_state(include_optional, base_report=seed_report)
+            self._scan_progress = seed
+            self._scan_progress_opt = include_optional
+            snapshot_copy = copy.deepcopy(seed)
 
         def _worker() -> None:
             with self._scan_lock:
-                self._run_scan(include_optional)
+                self._run_scan(include_optional, seed_progress=seed)
 
         thread = threading.Thread(target=_worker, name="agentvault-scan-refresh", daemon=True)
         self._refresh_thread = thread
         thread.start()
+        return snapshot_copy
 
-    def scan_report(self, include_optional: bool = False, force: bool = False) -> Dict[str, Any]:
-        """按「内存缓存 -> 磁盘快照 -> 实扫」三级取扫描结果.
-
-        十万级文件的全量扫描需要数十秒，为了打开页面不再空等：
-          1. 内存 TTL 内直接复用；
-          2. 首次打开时先返回上次的磁盘快照（标记 stale），并启动后台静默重扫；
-          3. 只有「重新盘点」这类显式刷新才同步等待完整扫描。
-        扫描加锁实现单飞（single-flight），连点刷新不会堆积多个扫描互相抢磁盘。
-        """
-
+    def scan_report(
+        self,
+        include_optional: bool = False,
+        force: bool = False,
+        progressive: bool = False,
+    ) -> Dict[str, Any]:
         def _fresh() -> bool:
             cache = self._scan_cache
             return bool(
@@ -130,6 +219,26 @@ class AgentVaultService:
                 and cache["expires_at"] > time.monotonic()
                 and cache["include_optional"] == include_optional
             )
+
+        if progressive:
+            if not force and _fresh():
+                return self._scan_cache["report"]  # type: ignore[index]
+
+            with self._progress_lock:
+                if (
+                    self._refresh_thread is not None
+                    and self._refresh_thread.is_alive()
+                    and self._scan_progress is not None
+                    and self._scan_progress_opt == include_optional
+                ):
+                    return copy.deepcopy(self._scan_progress)
+
+            base = None
+            if self._scan_cache is not None and self._scan_cache["include_optional"] == include_optional:
+                base = self._scan_cache["report"]
+            else:
+                base = self._load_snapshot(include_optional)
+            return self._start_background_refresh(include_optional, seed_report=base)
 
         if not force and _fresh():
             return self._scan_cache["report"]  # type: ignore[index]
@@ -139,15 +248,12 @@ class AgentVaultService:
         if not force:
             snapshot = self._load_snapshot(include_optional)
             if snapshot is not None:
-                # 有快照就立刻返回，刷新交给后台线程；即使后台正在扫也不排队等它，
-                # 否则并发打开页面时每个请求都要陪跑数十秒。
-                self._start_background_refresh(include_optional)
+                self._start_background_refresh(include_optional, seed_report=snapshot)
                 return snapshot
 
         with self._scan_lock:
             if not force and _fresh():
                 return self._scan_cache["report"]  # type: ignore[index]
-            # 等待期间已开始/完成过一次扫描：直接复用，避免连点刷新触发多次全量扫描
             if self._scan_cache is not None and (
                 self._scan_started_at >= request_started or self._scan_completed_at >= request_started
             ):
@@ -222,7 +328,6 @@ def create_server(
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", f"{ctype or 'application/octet-stream'}; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
-            # 前端资源不缓存：升级后避免浏览器继续使用旧的 app.js
             self.send_header("Cache-Control", "no-store, must-revalidate")
             self.end_headers()
             self.wfile.write(data)
@@ -238,7 +343,14 @@ def create_server(
                 elif path == "/api/scan":
                     include_opt = qs.get("include_optional", ["false"])[0].lower() == "true"
                     force = qs.get("refresh", ["false"])[0].lower() == "true"
-                    self._send_json(service.scan_report(include_optional=include_opt, force=force))
+                    progressive = qs.get("progressive", ["false"])[0].lower() == "true"
+                    self._send_json(
+                        service.scan_report(
+                            include_optional=include_opt,
+                            force=force,
+                            progressive=progressive,
+                        )
+                    )
                 elif path == "/api/history":
                     limit = int(qs.get("limit", ["50"])[0])
                     self._send_json({"items": service.diff_store.list_reports(limit=limit)})
@@ -328,11 +440,6 @@ def create_server(
 
 
 def _port_is_taken(host: str, port: int) -> bool:
-    """探测端口上是否已有服务在监听.
-
-    注意：http.server 在 Windows 上带 SO_REUSEADDR，直接 bind 不会报错，
-    会静默叠加出第二个实例并争抢同一端口，因此必须先主动探测。
-    """
     import socket
 
     probe_host = "127.0.0.1" if host in ("0.0.0.0", "", "::") else host
@@ -348,7 +455,6 @@ def run_server(
     open_browser: bool = False,
 ) -> None:
     if _port_is_taken(host, port):
-        # 已有一个 AgentVault 实例在运行（例如重复双击 run.bat）：复用而不是再起一个
         url = f"http://{host}:{port}"
         print(f"检测到 AgentVault 已在运行: {url}")
         if open_browser:

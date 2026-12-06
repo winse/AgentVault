@@ -300,17 +300,25 @@ class ArchiveStore:
         with self._session() as con:
             rows = con.execute(
                 """
-                SELECT seq, role, timestamp, content_blob, codec, dict_id, metadata_json
-                FROM messages
-                WHERE session_id = ?
-                ORDER BY seq ASC, id ASC;
+                SELECT m.seq, m.role, m.timestamp, m.content_blob, m.codec, m.dict_id,
+                       m.metadata_json, f.content AS fts_content
+                FROM messages m
+                LEFT JOIN messages_fts f ON f.rowid = m.id
+                WHERE m.session_id = ?
+                ORDER BY m.seq ASC, m.id ASC;
                 """,
                 (session_id,),
             ).fetchall()
         result: List[MessageRecord] = []
         for r in rows:
             db_dict = self.get_dict_bytes(r["dict_id"])
-            text = self.codec.decompress(bytes(r["content_blob"]), r["codec"], dict_bytes=db_dict)
+            try:
+                text = self.codec.decompress(bytes(r["content_blob"]), r["codec"], dict_bytes=db_dict)
+            except RuntimeError:
+                if r["fts_content"] is not None:
+                    text = str(r["fts_content"])
+                else:
+                    raise
             result.append(
                 MessageRecord(
                     role=r["role"],

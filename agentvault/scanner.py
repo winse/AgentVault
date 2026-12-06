@@ -17,7 +17,7 @@ import socket
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .adapters import BaseToolAdapter, list_adapters
 from .config import AgentVaultConfig
@@ -57,10 +57,70 @@ class AssetScanner:
     def __init__(self, config: Optional[AgentVaultConfig] = None) -> None:
         self.config = config or AgentVaultConfig()
 
+    def discover_skeleton(
+        self,
+        tool_ids: Optional[List[str]] = None,
+        include_optional: bool = False,
+    ) -> Dict[str, Any]:
+        """毫秒级目录骨架探测：不递归遍历文件，仅检测各工具与核心大目录是否存在."""
+        adapters = list_adapters(include_optional=include_optional)
+        if tool_ids:
+            wanted = {t.lower() for t in tool_ids}
+            adapters = [a for a in adapters if a.tool_id.lower() in wanted]
+
+        tool_dicts: List[Dict[str, Any]] = []
+        for adapter in adapters:
+            root = adapter.resolve_root_path(self.config)
+            root_exists = root.exists()
+            children: List[Dict[str, Any]] = []
+            if root_exists:
+                for spec in adapter.core_subdirs():
+                    sub_path = root / spec.rel_path
+                    sub_exists = sub_path.exists()
+                    sub_node = AssetNode(
+                        id=f"subdir:{adapter.tool_id}:{spec.name}",
+                        tool_id=adapter.tool_id,
+                        name=spec.name,
+                        path=str(sub_path),
+                        node_type="subdir",
+                        exists=sub_exists,
+                        recommended_strategies=list(spec.recommended_strategies),
+                        notes=spec.description,
+                    ).to_dict()
+                    sub_node["scanning"] = sub_exists
+                    children.append(sub_node)
+
+            tool_node = AssetNode(
+                id=f"tool:{adapter.tool_id}",
+                tool_id=adapter.tool_id,
+                name=adapter.display_name,
+                path=str(root),
+                node_type="tool",
+                exists=root_exists,
+                recommended_strategies=["ntfs_compress"] if root_exists else [],
+                notes="" if root_exists else "未检测到默认数据目录",
+            ).to_dict()
+            tool_node["children"] = children
+            tool_node["scanning"] = root_exists
+            tool_dicts.append(tool_node)
+
+        return {
+            "scanned_at": datetime.now(tz=timezone.utc).isoformat(),
+            "platform": f"{platform.system()} {platform.release()}",
+            "hostname": socket.gethostname(),
+            "total_logical_bytes": 0,
+            "total_disk_bytes": 0,
+            "total_reclaimable_sqlite_bytes": 0,
+            "tools": tool_dicts,
+            "in_progress": any(t.get("scanning") for t in tool_dicts),
+            "skeleton": True,
+        }
+
     def scan_all(
         self,
         tool_ids: Optional[List[str]] = None,
         include_optional: bool = False,
+        on_tool_done: Optional[Callable[[AssetNode, int], None]] = None,
     ) -> ScanReport:
         adapters = list_adapters(include_optional=include_optional)
         if tool_ids:
@@ -80,6 +140,8 @@ class AssetScanner:
             total_logical += node.logical_bytes
             total_disk += node.disk_bytes
             total_reclaimable += reclaimable
+            if on_tool_done is not None:
+                on_tool_done(node, reclaimable)
 
         return ScanReport(
             scanned_at=datetime.now(tz=timezone.utc).isoformat(),
@@ -113,7 +175,6 @@ class AssetScanner:
         threshold = self.config.large_file_threshold_bytes
         root_key = os.path.normcase(str(root))
 
-        # 核心子目录 -> 累计桶；前缀按长度降序，保证更深的子目录优先命中
         buckets: Dict[str, _DirAgg] = {}
         prefixes: List[Tuple[str, str]] = []
         for spec in specs:
@@ -124,10 +185,8 @@ class AssetScanner:
 
         totals = _DirAgg()
         root_candidates: List[Tuple[int, str]] = []
-        # 目录 -> 归属桶；按目录缓存，避免逐文件做 normcase + 前缀匹配
         bucket_of_dir: Dict[str, object] = {}
 
-        # 单次遍历：工具总量、各核心子目录统计、大文件候选一次算完
         for entry in iter_tree_entries(root):
             totals.logical_bytes += entry.size
             totals.disk_bytes += entry.disk_bytes
@@ -158,7 +217,6 @@ class AssetScanner:
                 notable = False
 
             if target is _ROOT_LEVEL:
-                # 根目录直属文件只做候选收集，体积已计入 totals
                 if notable:
                     root_candidates.append((entry.size, entry.path))
                 continue
@@ -212,7 +270,6 @@ class AssetScanner:
                 )
             )
 
-        # 工具根目录下的重要单文件（如 thread_history_1.sqlite）
         root_nodes, root_reclaim = self._build_candidate_nodes(adapter.tool_id, root_candidates, None)
         children.extend(root_nodes)
         reclaimable_sum += root_reclaim
@@ -240,7 +297,6 @@ class AssetScanner:
         candidates: List[Tuple[int, str]],
         limit: Optional[int],
     ) -> tuple[List[AssetNode], int]:
-        """按体积降序取前 limit 个候选文件构建节点（limit=None 表示不截断）."""
         candidates.sort(key=lambda pair: pair[0], reverse=True)
         picked = candidates if limit is None else candidates[:limit]
         nodes: List[AssetNode] = []
