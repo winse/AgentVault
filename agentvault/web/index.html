@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AgentVault — AI Agent 本地存储优化与可检索归档</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">AV</div>
+      <div>
+        <h1>AgentVault</h1>
+        <p class="subtitle">不清理 · 不迁移 · 前置风控 · 高压缩可检索归档</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span id="platform-badge" class="badge badge-neutral">检测环境中...</span>
+      <button id="btn-rescan" class="btn btn-secondary">重新盘点</button>
+      <button id="btn-sync-top" class="btn btn-primary">增量同步归档</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="kpi-grid">
+      <div class="kpi-card">
+        <span class="kpi-label">总逻辑体积 (Logical)</span>
+        <strong id="kpi-logical" class="kpi-value">--</strong>
+        <span id="kpi-tools-count" class="kpi-sub">扫描中...</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">实际磁盘占用 (Size on Disk)</span>
+        <strong id="kpi-disk" class="kpi-value">--</strong>
+        <span id="kpi-saved-ntfs" class="kpi-sub">含当前 NTFS 压缩收益</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">SQLite 可回收空闲页</span>
+        <strong id="kpi-reclaimable" class="kpi-value accent-amber">--</strong>
+        <span class="kpi-sub">只读 PRAGMA 诊断，VACUUM 无损回收</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">归档库规模与压缩比</span>
+        <strong id="kpi-archive" class="kpi-value accent-green">--</strong>
+        <span id="kpi-archive-sub" class="kpi-sub">SQLite + FTS5 + Zstd</span>
+      </div>
+    </section>
+
+    <nav class="tabs">
+      <button class="tab active" data-tab="scanner">资产盘点与原地优化</button>
+      <button class="tab" data-tab="history">优化对比与撤销历史</button>
+      <button class="tab" data-tab="archive">归档浏览与跨工具检索</button>
+    </nav>
+
+    <section id="tab-scanner" class="tab-panel active">
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <span id="selected-summary" class="muted">已勾选 0 项</span>
+          <label class="checkbox-inline">
+            <input type="checkbox" id="chk-include-optional" />
+            <span>显示预留扩展工具 (Windsurf / Cline)</span>
+          </label>
+        </div>
+        <div class="toolbar-right">
+          <button id="btn-clear-sel" class="btn btn-ghost">清空勾选</button>
+          <button id="btn-preflight" class="btn btn-primary" disabled>前置风控预检</button>
+        </div>
+      </div>
+
+      <div id="latest-diff-banner" class="diff-banner hidden"></div>
+
+      <div class="card">
+        <div class="table-wrap">
+          <table class="tree-table">
+            <thead>
+              <tr>
+                <th style="width: 36px;"></th>
+                <th>工具 / 目录 / 大文件</th>
+                <th>逻辑大小</th>
+                <th>磁盘占用</th>
+                <th>状态与 SQLite 健康度</th>
+                <th style="width: 190px;">优化策略</th>
+              </tr>
+            </thead>
+            <tbody id="scanner-tbody">
+              <tr><td colspan="6" class="empty-cell">正在扫描本地 AI Agent 存储目录...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-history" class="tab-panel">
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <span class="muted">持久化记录每次优化前后的双口径体积，NTFS 压缩任务支持一键解压还原。</span>
+        </div>
+        <div class="toolbar-right">
+          <button id="btn-refresh-history" class="btn btn-secondary">刷新历史</button>
+        </div>
+      </div>
+      <div id="history-list" class="history-list">
+        <div class="card empty-cell">暂无优化记录</div>
+      </div>
+    </section>
+
+    <section id="tab-archive" class="tab-panel">
+      <div class="archive-controls card">
+        <div class="control-row">
+          <input id="search-input" type="text" class="input grow" placeholder="输入关键词或正则表达式跨工具全文检索（支持中英文）..." />
+          <select id="filter-tool" class="select">
+            <option value="">全部工具</option>
+            <option value="cursor">Cursor</option>
+            <option value="codex">Codex</option>
+            <option value="claude_code">Claude Code</option>
+            <option value="opencode">OpenCode</option>
+          </select>
+          <select id="filter-role" class="select">
+            <option value="">全部角色</option>
+            <option value="user">User</option>
+            <option value="assistant">Assistant</option>
+            <option value="tool">Tool Output</option>
+            <option value="system">System</option>
+          </select>
+          <select id="sort-sessions" class="select">
+            <option value="updated_at">按更新时间</option>
+            <option value="raw_bytes">按原始体积</option>
+            <option value="message_count">按消息数</option>
+          </select>
+          <label class="checkbox-inline">
+            <input type="checkbox" id="chk-regex" />
+            <span>正则</span>
+          </label>
+          <button id="btn-search" class="btn btn-primary">检索 / 浏览</button>
+        </div>
+        <div id="sync-status" class="muted small-note"></div>
+      </div>
+
+      <div class="archive-split">
+        <div class="card archive-list-pane">
+          <div class="pane-header">
+            <strong id="archive-list-title">历史会话列表</strong>
+            <span id="archive-list-count" class="badge badge-neutral">0</span>
+          </div>
+          <div id="archive-items" class="list-scroll">
+            <div class="empty-cell">点击右上角“增量同步归档”导入本地对话</div>
+          </div>
+        </div>
+
+        <div class="card archive-reader-pane">
+          <div class="pane-header">
+            <div>
+              <strong id="reader-title">请选择左侧会话或搜索结果</strong>
+              <div id="reader-meta" class="muted small-note"></div>
+            </div>
+            <button id="btn-export-md" class="btn btn-secondary" disabled>一键导出 Markdown</button>
+          </div>
+          <div id="reader-body" class="reader-scroll">
+            <div class="empty-cell">选中任意会话后，将即时解压完整上下文并展示于此。</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="preflight-modal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h2>前置风控预检（Pre-flight Guard）</h2>
+        <button id="btn-close-modal" class="btn-icon" aria-label="关闭">✕</button>
+      </div>
+      <div id="preflight-content" class="modal-body"></div>
+      <div class="modal-footer">
+        <button id="btn-cancel-modal" class="btn btn-ghost">取消</button>
+        <button id="btn-run-dry" class="btn btn-secondary">Dry-Run 演练</button>
+        <button id="btn-run-exec" class="btn btn-danger" disabled>确认并原地执行</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
