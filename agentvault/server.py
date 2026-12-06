@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import sys
 import urllib.parse
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from .archive import ArchiveSearchEngine, ArchiveStore, ArchiveSyncEngine
 from .config import AgentVaultConfig
@@ -18,7 +19,18 @@ from .models import OptimizationTarget
 from .optimizer import InPlaceOptimizer, PreflightBlockedError
 from .scanner import AssetScanner
 
-WEB_DIR = Path(__file__).resolve().parent / "web"
+
+def _resolve_web_dir() -> Path:
+    """兼容源码运行与 PyInstaller 单文件打包（sys._MEIPASS）的静态资源路径."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidate = Path(meipass) / "agentvault" / "web"
+        if candidate.is_dir():
+            return candidate
+    return Path(__file__).resolve().parent / "web"
+
+
+WEB_DIR = _resolve_web_dir()
 
 
 class AgentVaultService:
@@ -55,6 +67,7 @@ def create_server(
     service = AgentVaultService(config)
     bind_host = host or service.config.host
     bind_port = service.config.port if port is None else port
+    web_root = _resolve_web_dir().resolve()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -91,8 +104,8 @@ def create_server(
             if ".." in clean:
                 self.send_error(HTTPStatus.FORBIDDEN)
                 return
-            file_path = (WEB_DIR / clean).resolve()
-            if not str(file_path).startswith(str(WEB_DIR.resolve())) or not file_path.is_file():
+            file_path = (web_root / clean).resolve()
+            if not str(file_path).startswith(str(web_root)) or not file_path.is_file():
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
             ctype, _ = mimetypes.guess_type(str(file_path))
@@ -212,6 +225,7 @@ def run_server(
     server = create_server(config=config, host=host, port=port)
     url = f"http://{host}:{server.server_address[1]}"
     print(f"AgentVault 本地 Web 控制台已启动: {url}")
+    print(f"数据目录: {server.service.config.data_dir}")  # type: ignore[attr-defined]
     print("按 Ctrl+C 停止服务。")
     if open_browser:
         try:
