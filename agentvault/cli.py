@@ -18,6 +18,24 @@ from .scanner import AssetScanner
 from .server import run_server
 
 
+def _configure_stdio() -> None:
+    """在 Windows 非 UTF-8 控制台或重定向场景下强制 UTF-8 输出.
+
+    `json.dumps(..., ensure_ascii=False)` 会输出中文；当 stdout 被重定向到文件/管道时，
+    Python 会按系统 locale（如英文 Windows 的 cp1252）编码，导致 UnicodeEncodeError
+    并使命令以非 0 退出码失败（CI 冒烟测试即因此失败）。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="backslashreplace")
+        except (ValueError, OSError):
+            # 某些包装流不支持重新配置，保持原样即可
+            pass
+
+
 def _build_config(args: argparse.Namespace) -> AgentVaultConfig:
     overrides: Dict[str, Path] = {}
     for pair in getattr(args, "override", None) or []:
@@ -230,6 +248,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    _configure_stdio()
     parser = build_parser()
     args = parser.parse_args(argv)
     return int(args.func(args))
