@@ -54,14 +54,31 @@ document.querySelectorAll(".tab").forEach((btn) => {
 async function loadScan() {
   const incOpt = document.getElementById("chk-include-optional").checked;
   const tbody = document.getElementById("scanner-tbody");
-  tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">正在扫描本地 AI Agent 存储目录...</td></tr>`;
+  const badge = document.getElementById("platform-badge");
+  const startedAt = Date.now();
+  tbody.innerHTML = `<tr><td colspan="6" class="empty-cell" id="scan-progress">正在扫描本地 AI Agent 存储目录...</td></tr>`;
+
+  // 全量遍历可能是十万级文件、耗时数十秒，这里持续回显已用时间，避免界面看起来卡死
+  const timer = setInterval(() => {
+    const secs = Math.round((Date.now() - startedAt) / 1000);
+    const cell = document.getElementById("scan-progress");
+    if (cell) {
+      cell.textContent = `正在扫描本地 AI Agent 存储目录... 已用时 ${secs}s`;
+    }
+    if (badge) {
+      badge.textContent = `检测环境中... ${secs}s`;
+    }
+  }, 1000);
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 180000);
   try {
-    const report = await api(`/api/scan?include_optional=${incOpt}`);
+    const report = await api(`/api/scan?include_optional=${incOpt}`, { signal: controller.signal });
     state.scanReport = report;
     state.selected.clear();
     updateSelectionUI();
 
-    document.getElementById("platform-badge").textContent = `${report.platform} · ${report.hostname}`;
+    badge.textContent = `${report.platform} · ${report.hostname}`;
     document.getElementById("kpi-logical").textContent = fmtBytes(report.total_logical_bytes);
     document.getElementById("kpi-disk").textContent = fmtBytes(report.total_disk_bytes);
     const saved = Math.max(0, report.total_logical_bytes - report.total_disk_bytes);
@@ -72,7 +89,16 @@ async function loadScan() {
 
     renderScannerTree(report.tools);
   } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">扫描失败: ${esc(err.message)}</td></tr>`;
+    const msg = err.name === "AbortError"
+      ? "扫描超时（超过 180 秒），请在「工具 / 目录」中缩小范围后重试"
+      : err.message;
+    tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">扫描失败: ${esc(msg)}</td></tr>`;
+    if (badge) {
+      badge.textContent = "检测环境失败";
+    }
+  } finally {
+    clearInterval(timer);
+    clearTimeout(timeout);
   }
 }
 

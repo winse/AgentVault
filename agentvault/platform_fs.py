@@ -13,7 +13,7 @@ import os
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Tuple
+from typing import Iterator, NamedTuple, Tuple
 
 FILE_ATTRIBUTE_COMPRESSED = 0x00000800
 INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
@@ -84,6 +84,77 @@ def get_file_size_info(path: Path) -> FileSizeInfo:
     return FileSizeInfo(logical_bytes=logical, disk_bytes=disk, ntfs_compressed=False)
 
 
+class TreeEntry(NamedTuple):
+    """单次遍历产出的文件条目（属性已在枚举时取回，无需额外系统调用）.
+
+    字段 `dir` 供调用方按目录做一次性归属判断，避免对每个文件重复计算路径。
+    """
+
+    dir: str
+    name: str
+    path: str
+    size: int
+    disk_bytes: int
+    compressed: bool
+
+
+def _attributes_of(st: os.stat_result) -> int:
+    """Windows 下 os.stat_result 直接携带 dwFileAttributes."""
+    return getattr(st, "st_file_attributes", 0)
+
+
+def _compressed_disk_bytes(path: str, fallback: int) -> int:
+    """仅对确实启用了 NTFS 压缩的文件查询真实占用（这类文件极少）."""
+    if _kernel32 is None:
+        return fallback
+    high = wintypes.DWORD(0)
+    low = _kernel32.GetCompressedFileSizeW(path, ctypes.byref(high))
+    if low == INVALID_FILE_SIZE and ctypes.get_last_error() != 0:
+        return fallback
+    return (high.value << 32) | low
+
+
+def iter_tree_entries(root: Path) -> Iterator[TreeEntry]:
+    """单次 os.scandir 深度遍历，yield 每个文件的体积与压缩状态.
+
+    性能要点：Windows 的 FindFirstFile/FindNextFile 会在目录枚举时一并返回
+    dwFileAttributes 与文件大小，`DirEntry.stat()` 命中该缓存几乎零成本；
+    因此这里不需要额外的 GetFileAttributesW（每个文件约 0.1ms，十万级文件即数十秒）。
+    对普通文件，磁盘占用与逻辑大小一致（GetCompressedFileSizeW 亦返回逻辑大小），
+    仅压缩文件才需要逐文件查询真实分配尺寸。
+
+    修复符号链接/目录联接（junction）导致的递归环路：`follow_symlinks=False`
+    时重解析点不会被当作目录继续下潜。
+    """
+    stack: list[str] = [str(root)]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    size = st.st_size
+                    compressed = bool(_attributes_of(st) & FILE_ATTRIBUTE_COMPRESSED)
+                    disk = _compressed_disk_bytes(entry.path, size) if compressed else size
+                    yield TreeEntry(
+                        dir=current,
+                        name=entry.name,
+                        path=entry.path,
+                        size=size,
+                        disk_bytes=disk,
+                        compressed=compressed,
+                    )
+        except OSError:
+            # 权限不足或目录已被删除：跳过该分支而非中断整次扫描
+            continue
+
+
 def get_dir_size_info(root: Path) -> Tuple[int, int, int, bool]:
     """递归计算目录的 (logical_bytes, disk_bytes, file_count, any_compressed)."""
     if not root.exists():
@@ -97,15 +168,12 @@ def get_dir_size_info(root: Path) -> Tuple[int, int, int, bool]:
     file_count = 0
     compressed_flag = is_ntfs_compressed(root)
 
-    for dirpath, _dirnames, filenames in os.walk(root):
-        for fname in filenames:
-            fpath = Path(dirpath) / fname
-            info = get_file_size_info(fpath)
-            logical_total += info.logical_bytes
-            disk_total += info.disk_bytes
-            file_count += 1
-            if info.ntfs_compressed:
-                compressed_flag = True
+    for entry in iter_tree_entries(root):
+        logical_total += entry.size
+        disk_total += entry.disk_bytes
+        file_count += 1
+        if entry.compressed:
+            compressed_flag = True
 
     return logical_total, disk_total, file_count, compressed_flag
 

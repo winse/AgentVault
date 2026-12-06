@@ -4,6 +4,9 @@
   - 逻辑大小 (logical_bytes) 与磁盘实际占用 (disk_bytes) 双口径统计
   - NTFS 压缩属性状态识别
   - SQLite 只读 PRAGMA 健康度诊断与可回收空闲页估算
+
+性能约定：整棵工具目录只遍历一次，工具总量、各核心子目录统计与大文件候选
+在同一次 os.scandir 中累积完成（早期实现会重复遍历 3 次，十万级文件时可达数分钟）。
 """
 
 from __future__ import annotations
@@ -11,15 +14,41 @@ from __future__ import annotations
 import os
 import platform
 import socket
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional, Set
+from typing import Dict, List, Optional, Tuple
 
 from .adapters import BaseToolAdapter, list_adapters
 from .config import AgentVaultConfig
 from .models import AssetNode, ScanReport, SqliteHealth
-from .platform_fs import get_dir_size_info, get_file_size_info, is_ntfs_compressed
-from .sqlite_diag import diagnose_sqlite, is_sqlite_file
+from .platform_fs import get_file_size_info, is_ntfs_compressed, iter_tree_entries
+from .sqlite_diag import SQLITE_EXTENSIONS, diagnose_sqlite, is_sqlite_file
+
+
+@dataclass
+class _DirAgg:
+    """遍历途中累积的目录统计与候选大文件."""
+
+    logical_bytes: int = 0
+    disk_bytes: int = 0
+    file_count: int = 0
+    compressed: bool = False
+    candidates: List[Tuple[int, str]] = field(default_factory=list)
+
+
+_SQLITE_SUFFIXES = tuple(SQLITE_EXTENSIONS)
+_UNSET = object()
+_ROOT_LEVEL = object()
+
+
+def _looks_like_sqlite(name: str, size: int) -> bool:
+    """廉价初筛：只对 SQLite 常见扩展名做文件头校验，避免逐文件 open().
+
+    使用 str.endswith 而非 pathlib.suffix：后者需要重新解析整条路径，
+    在十万级文件规模下会额外消耗十秒以上。
+    """
+    return size > 0 and name.lower().endswith(_SQLITE_SUFFIXES)
 
 
 class AssetScanner:
@@ -78,14 +107,72 @@ class AssetScanner:
                 0,
             )
 
-        logical, disk, fcount, compressed = get_dir_size_info(root)
-        children: List[AssetNode] = []
-        seen_paths: Set[Path] = set()
+        specs = adapter.core_subdirs()
+        threshold = self.config.large_file_threshold_bytes
+        root_key = os.path.normcase(str(root))
 
-        # 1) 核心子目录
-        for spec in adapter.core_subdirs():
+        # 核心子目录 -> 累计桶；前缀按长度降序，保证更深的子目录优先命中
+        buckets: Dict[str, _DirAgg] = {}
+        prefixes: List[Tuple[str, str]] = []
+        for spec in specs:
+            key = os.path.normcase(str(root / spec.rel_path))
+            buckets[key] = _DirAgg()
+            prefixes.append((key + os.sep, key))
+        prefixes.sort(key=lambda pair: len(pair[0]), reverse=True)
+
+        totals = _DirAgg()
+        root_candidates: List[Tuple[int, str]] = []
+        # 目录 -> 归属桶；按目录缓存，避免逐文件做 normcase + 前缀匹配
+        bucket_of_dir: Dict[str, object] = {}
+
+        # 单次遍历：工具总量、各核心子目录统计、大文件候选一次算完
+        for entry in iter_tree_entries(root):
+            totals.logical_bytes += entry.size
+            totals.disk_bytes += entry.disk_bytes
+            totals.file_count += 1
+            if entry.compressed:
+                totals.compressed = True
+
+            target = bucket_of_dir.get(entry.dir, _UNSET)
+            if target is _UNSET:
+                ndir = os.path.normcase(entry.dir)
+                target = None
+                for prefix, key in prefixes:
+                    if ndir == key or ndir.startswith(prefix):
+                        target = buckets[key]
+                        break
+                else:
+                    if ndir == root_key:
+                        target = _ROOT_LEVEL
+                bucket_of_dir[entry.dir] = target
+            if target is None:
+                continue
+
+            if entry.size >= threshold:
+                notable = True
+            elif _looks_like_sqlite(entry.name, entry.size):
+                notable = is_sqlite_file(Path(entry.path))
+            else:
+                notable = False
+
+            if target is _ROOT_LEVEL:
+                # 根目录直属文件只做候选收集，体积已计入 totals
+                if notable:
+                    root_candidates.append((entry.size, entry.path))
+                continue
+
+            target.logical_bytes += entry.size
+            target.disk_bytes += entry.disk_bytes
+            target.file_count += 1
+            if entry.compressed:
+                target.compressed = True
+            if notable:
+                target.candidates.append((entry.size, entry.path))
+
+        children: List[AssetNode] = []
+        for spec in specs:
             sub_path = root / spec.rel_path
-            seen_paths.add(sub_path.resolve())
+            agg = buckets[os.path.normcase(str(sub_path))]
             if not sub_path.exists():
                 children.append(
                     AssetNode(
@@ -101,8 +188,9 @@ class AssetScanner:
                 )
                 continue
 
-            s_logical, s_disk, s_count, s_comp = get_dir_size_info(sub_path)
-            large_files, sub_reclaim = self._collect_notable_files(adapter.tool_id, sub_path)
+            large_files, sub_reclaim = self._build_candidate_nodes(
+                adapter.tool_id, agg.candidates, self.config.max_large_files_per_subdir
+            )
             reclaimable_sum += sub_reclaim
             children.append(
                 AssetNode(
@@ -112,25 +200,20 @@ class AssetScanner:
                     path=str(sub_path),
                     node_type="subdir",
                     exists=True,
-                    logical_bytes=s_logical,
-                    disk_bytes=s_disk,
-                    ntfs_compressed=s_comp,
-                    file_count=s_count,
+                    logical_bytes=agg.logical_bytes,
+                    disk_bytes=agg.disk_bytes,
+                    ntfs_compressed=agg.compressed,
+                    file_count=agg.file_count,
                     recommended_strategies=list(spec.recommended_strategies),
                     children=large_files,
                     notes=spec.description,
                 )
             )
 
-        # 2) 工具根目录下的重要 SQLite 或大文件（如 thread_history_1.sqlite）
-        for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
-            if entry.resolve() in seen_paths:
-                continue
-            if entry.is_file():
-                fnode, f_reclaim = self._build_file_node_if_notable(adapter.tool_id, entry)
-                if fnode is not None:
-                    children.append(fnode)
-                    reclaimable_sum += f_reclaim
+        # 工具根目录下的重要单文件（如 thread_history_1.sqlite）
+        root_nodes, root_reclaim = self._build_candidate_nodes(adapter.tool_id, root_candidates, None)
+        children.extend(root_nodes)
+        reclaimable_sum += root_reclaim
 
         children.sort(key=lambda c: c.disk_bytes, reverse=True)
         tool_node = AssetNode(
@@ -140,46 +223,31 @@ class AssetScanner:
             path=str(root),
             node_type="tool",
             exists=True,
-            logical_bytes=logical,
-            disk_bytes=disk,
-            ntfs_compressed=compressed or is_ntfs_compressed(root),
-            file_count=fcount,
+            logical_bytes=totals.logical_bytes,
+            disk_bytes=totals.disk_bytes,
+            ntfs_compressed=totals.compressed or is_ntfs_compressed(root),
+            file_count=totals.file_count,
             recommended_strategies=["ntfs_compress"],
             children=children,
         )
         return tool_node, reclaimable_sum
 
-    def _collect_notable_files(self, tool_id: str, subdir: Path) -> tuple[List[AssetNode], int]:
-        candidates: List[tuple[int, Path]] = []
-        reclaimable_sum = 0
-        threshold = self.config.large_file_threshold_bytes
-
-        for dirpath, _dirnames, filenames in os.walk(subdir):
-            for fname in filenames:
-                fpath = Path(dirpath) / fname
-                try:
-                    size = fpath.stat().st_size
-                except OSError:
-                    continue
-                if size >= threshold or is_sqlite_file(fpath):
-                    candidates.append((size, fpath))
-
+    def _build_candidate_nodes(
+        self,
+        tool_id: str,
+        candidates: List[Tuple[int, str]],
+        limit: Optional[int],
+    ) -> tuple[List[AssetNode], int]:
+        """按体积降序取前 limit 个候选文件构建节点（limit=None 表示不截断）."""
         candidates.sort(key=lambda pair: pair[0], reverse=True)
+        picked = candidates if limit is None else candidates[:limit]
         nodes: List[AssetNode] = []
-        for _size, fpath in candidates[: self.config.max_large_files_per_subdir]:
-            node, reclaim = self._build_file_node(tool_id, fpath)
+        reclaimable_sum = 0
+        for _size, path in picked:
+            node, reclaim = self._build_file_node(tool_id, Path(path))
             nodes.append(node)
             reclaimable_sum += reclaim
         return nodes, reclaimable_sum
-
-    def _build_file_node_if_notable(self, tool_id: str, fpath: Path) -> tuple[Optional[AssetNode], int]:
-        try:
-            size = fpath.stat().st_size
-        except OSError:
-            return None, 0
-        if size >= self.config.large_file_threshold_bytes or is_sqlite_file(fpath):
-            return self._build_file_node(tool_id, fpath)
-        return None, 0
 
     def _build_file_node(self, tool_id: str, fpath: Path) -> tuple[AssetNode, int]:
         info = get_file_size_info(fpath)
