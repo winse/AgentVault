@@ -1,0 +1,4 @@
+# 推荐安装以启用 Zstd 字典高压缩与精确进程占用检测；
+# 若未安装，AgentVault 会自动平滑降级为 zlib 与 Windows 原生 tasklist / ctypes。
+zstandard>=0.22.0
+psutil>=5.9.0
