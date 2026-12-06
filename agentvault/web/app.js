@@ -3,6 +3,7 @@ const state = {
   selected: new Map(),
   lastPreflight: null,
   activeSessionId: null,
+  staleFollowUp: false,
 };
 
 function fmtBytes(bytes) {
@@ -51,14 +52,16 @@ document.querySelectorAll(".tab").forEach((btn) => {
   });
 });
 
-async function loadScan() {
+async function loadScan(force = false) {
   const incOpt = document.getElementById("chk-include-optional").checked;
   const tbody = document.getElementById("scanner-tbody");
   const badge = document.getElementById("platform-badge");
   const startedAt = Date.now();
-  tbody.innerHTML = `<tr><td colspan="6" class="empty-cell" id="scan-progress">正在扫描本地 AI Agent 存储目录...</td></tr>`;
+  // 已有结果时不要清空表格：扫描期间继续展示旧数据，只在角标上提示进度
+  if (!state.scanReport) {
+    tbody.innerHTML = `<tr><td colspan="6" class="empty-cell" id="scan-progress">正在扫描本地 AI Agent 存储目录...</td></tr>`;
+  }
 
-  // 全量遍历可能是十万级文件、耗时数十秒，这里持续回显已用时间，避免界面看起来卡死
   const timer = setInterval(() => {
     const secs = Math.round((Date.now() - startedAt) / 1000);
     const cell = document.getElementById("scan-progress");
@@ -66,35 +69,58 @@ async function loadScan() {
       cell.textContent = `正在扫描本地 AI Agent 存储目录... 已用时 ${secs}s`;
     }
     if (badge) {
-      badge.textContent = `检测环境中... ${secs}s`;
+      badge.textContent = `正在盘点... ${secs}s`;
     }
   }, 1000);
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 180000);
   try {
-    const report = await api(`/api/scan?include_optional=${incOpt}`, { signal: controller.signal });
+    const url = `/api/scan?include_optional=${incOpt}${force ? "&refresh=true" : ""}`;
+    const report = await api(url, { signal: controller.signal });
     state.scanReport = report;
     state.selected.clear();
     updateSelectionUI();
 
-    badge.textContent = `${report.platform} · ${report.hostname}`;
+    const detected = report.tools.filter((t) => t.exists).length;
     document.getElementById("kpi-logical").textContent = fmtBytes(report.total_logical_bytes);
     document.getElementById("kpi-disk").textContent = fmtBytes(report.total_disk_bytes);
     const saved = Math.max(0, report.total_logical_bytes - report.total_disk_bytes);
     document.getElementById("kpi-saved-ntfs").textContent = `当前压缩已省 ${fmtBytes(saved)}`;
     document.getElementById("kpi-reclaimable").textContent = fmtBytes(report.total_reclaimable_sqlite_bytes);
-    const detected = report.tools.filter((t) => t.exists).length;
     document.getElementById("kpi-tools-count").textContent = `已检测到 ${detected} / ${report.tools.length} 个工具目录`;
 
+    if (report.stale) {
+      // 先用上次快照秒出结果，后台正在重扫；稍后自动拉取新结果
+      const when = report.snapshot_saved_at ? new Date(report.snapshot_saved_at).toLocaleString() : "上次";
+      badge.textContent = `${report.platform} · ${when} 的快照 · 后台刷新中`;
+      badge.title = "已先显示上次扫描结果，正在后台重新盘点";
+    } else {
+      badge.textContent = `${report.platform} · ${report.hostname}`;
+      badge.title = report.duration_seconds ? `本次扫描耗时 ${report.duration_seconds}s` : "";
+    }
+
     renderScannerTree(report.tools);
+
+    if (report.stale && !state.staleFollowUp) {
+      // 后台重扫完成后（该请求会等待扫描结束）自动替换为最新数据
+      state.staleFollowUp = true;
+      setTimeout(() => loadScan(), 1500);
+    } else if (!report.stale) {
+      state.staleFollowUp = false;
+    }
   } catch (err) {
     const msg = err.name === "AbortError"
-      ? "扫描超时（超过 180 秒），请在「工具 / 目录」中缩小范围后重试"
+      ? "扫描超时（超过 180 秒），请稍后重试"
       : err.message;
-    tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">扫描失败: ${esc(msg)}</td></tr>`;
-    if (badge) {
-      badge.textContent = "检测环境失败";
+    if (state.scanReport) {
+      // 已有快照结果在展示，不要用错误信息覆盖掉可用的数据
+      showToast(`后台刷新失败：${msg}`);
+    } else {
+      tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">扫描失败: ${esc(msg)}</td></tr>`;
+      if (badge) {
+        badge.textContent = "检测环境失败";
+      }
     }
   } finally {
     clearInterval(timer);
@@ -457,7 +483,7 @@ async function openSession(sessionId) {
   }
 }
 
-document.getElementById("btn-rescan").addEventListener("click", loadScan);
+document.getElementById("btn-rescan").addEventListener("click", () => loadScan(true));
 document.getElementById("chk-include-optional").addEventListener("change", loadScan);
 document.getElementById("btn-clear-sel").addEventListener("click", () => {
   state.selected.clear();

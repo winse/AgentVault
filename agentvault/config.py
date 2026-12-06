@@ -41,6 +41,7 @@ class AgentVaultConfig:
     large_file_threshold_bytes: int = 10 * 1024 * 1024
     max_large_files_per_subdir: int = 20
     vacuum_free_space_multiplier: float = 1.2
+    scan_cache_ttl_seconds: int = 300
     host: str = "127.0.0.1"
     port: int = 18765
 
@@ -59,6 +60,11 @@ class AgentVaultConfig:
     @property
     def history_db_path(self) -> Path:
         return self.data_dir / "operations.db"
+
+    @property
+    def scan_snapshot_path(self) -> Path:
+        """上次扫描结果的快照，用于打开页面时先秒出结果再后台刷新."""
+        return self.data_dir / "scan_snapshot.json"
 
     def get_override(self, tool_id: str) -> Optional[Path]:
         return self.tool_path_overrides.get(tool_id.lower())
