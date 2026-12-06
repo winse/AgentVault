@@ -3,7 +3,6 @@ const state = {
   selected: new Map(),
   lastPreflight: null,
   activeSessionId: null,
-  staleFollowUp: false,
 };
 
 function fmtBytes(bytes) {
@@ -78,36 +77,10 @@ async function loadScan(force = false) {
   try {
     const url = `/api/scan?include_optional=${incOpt}${force ? "&refresh=true" : ""}`;
     const report = await api(url, { signal: controller.signal });
-    state.scanReport = report;
-    state.selected.clear();
-    updateSelectionUI();
-
-    const detected = report.tools.filter((t) => t.exists).length;
-    document.getElementById("kpi-logical").textContent = fmtBytes(report.total_logical_bytes);
-    document.getElementById("kpi-disk").textContent = fmtBytes(report.total_disk_bytes);
-    const saved = Math.max(0, report.total_logical_bytes - report.total_disk_bytes);
-    document.getElementById("kpi-saved-ntfs").textContent = `当前压缩已省 ${fmtBytes(saved)}`;
-    document.getElementById("kpi-reclaimable").textContent = fmtBytes(report.total_reclaimable_sqlite_bytes);
-    document.getElementById("kpi-tools-count").textContent = `已检测到 ${detected} / ${report.tools.length} 个工具目录`;
-
+    applyReport(report);
     if (report.stale) {
-      // 先用上次快照秒出结果，后台正在重扫；稍后自动拉取新结果
-      const when = report.snapshot_saved_at ? new Date(report.snapshot_saved_at).toLocaleString() : "上次";
-      badge.textContent = `${report.platform} · ${when} 的快照 · 后台刷新中`;
-      badge.title = "已先显示上次扫描结果，正在后台重新盘点";
-    } else {
-      badge.textContent = `${report.platform} · ${report.hostname}`;
-      badge.title = report.duration_seconds ? `本次扫描耗时 ${report.duration_seconds}s` : "";
-    }
-
-    renderScannerTree(report.tools);
-
-    if (report.stale && !state.staleFollowUp) {
-      // 后台重扫完成后（该请求会等待扫描结束）自动替换为最新数据
-      state.staleFollowUp = true;
-      setTimeout(() => loadScan(), 1500);
-    } else if (!report.stale) {
-      state.staleFollowUp = false;
+      // 展示的是上次快照，后台正在重扫；轮询直到拿到新结果
+      pollFreshScan();
     }
   } catch (err) {
     const msg = err.name === "AbortError"
@@ -115,7 +88,7 @@ async function loadScan(force = false) {
       : err.message;
     if (state.scanReport) {
       // 已有快照结果在展示，不要用错误信息覆盖掉可用的数据
-      showToast(`后台刷新失败：${msg}`);
+      showToast(`刷新失败：${msg}`);
     } else {
       tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">扫描失败: ${esc(msg)}</td></tr>`;
       if (badge) {
@@ -126,6 +99,49 @@ async function loadScan(force = false) {
     clearInterval(timer);
     clearTimeout(timeout);
   }
+}
+
+function applyReport(report) {
+  state.scanReport = report;
+  state.selected.clear();
+  updateSelectionUI();
+
+  const badge = document.getElementById("platform-badge");
+  const detected = report.tools.filter((t) => t.exists).length;
+  document.getElementById("kpi-logical").textContent = fmtBytes(report.total_logical_bytes);
+  document.getElementById("kpi-disk").textContent = fmtBytes(report.total_disk_bytes);
+  const saved = Math.max(0, report.total_logical_bytes - report.total_disk_bytes);
+  document.getElementById("kpi-saved-ntfs").textContent = `当前压缩已省 ${fmtBytes(saved)}`;
+  document.getElementById("kpi-reclaimable").textContent = fmtBytes(report.total_reclaimable_sqlite_bytes);
+  document.getElementById("kpi-tools-count").textContent = `已检测到 ${detected} / ${report.tools.length} 个工具目录`;
+
+  if (report.stale) {
+    const when = report.snapshot_saved_at ? new Date(report.snapshot_saved_at).toLocaleString() : "上次";
+    badge.textContent = `${report.platform} · ${when} 的快照 · 后台刷新中`;
+    badge.title = "已先显示上次扫描结果，正在后台重新盘点";
+  } else {
+    badge.textContent = `${report.platform} · ${report.hostname}`;
+    badge.title = report.duration_seconds ? `本次扫描耗时 ${report.duration_seconds}s` : "";
+  }
+
+  renderScannerTree(report.tools);
+}
+
+async function pollFreshScan(attempt = 0) {
+  // 后台重扫通常十几到几十秒，轮询一次拿新结果；超过约 2 分钟则放弃，保留快照展示
+  if (attempt > 30) return;
+  await new Promise((r) => setTimeout(r, 4000));
+  const incOpt = document.getElementById("chk-include-optional").checked;
+  try {
+    const report = await api(`/api/scan?include_optional=${incOpt}`);
+    if (!report.stale) {
+      applyReport(report);
+      return;
+    }
+  } catch (_) {
+    // 网络抖动或服务忙碌时继续轮询
+  }
+  pollFreshScan(attempt + 1);
 }
 
 function renderScannerTree(tools) {

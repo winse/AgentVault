@@ -138,8 +138,9 @@ class AgentVaultService:
 
         if not force:
             snapshot = self._load_snapshot(include_optional)
-            if snapshot is not None and not (self._refresh_thread and self._refresh_thread.is_alive()):
-                # 已有结果先秒出，随后后台静默刷新（前端会在拿到新结果后自动替换）
+            if snapshot is not None:
+                # 有快照就立刻返回，刷新交给后台线程；即使后台正在扫也不排队等它，
+                # 否则并发打开页面时每个请求都要陪跑数十秒。
                 self._start_background_refresh(include_optional)
                 return snapshot
 
