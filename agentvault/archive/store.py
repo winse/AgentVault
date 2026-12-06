@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from ..models import MessageRecord, SessionRecord
 from .codec import CompressionCodec
@@ -28,8 +29,22 @@ class ArchiveStore:
         con.execute("PRAGMA journal_mode = WAL;")
         return con
 
+    @contextmanager
+    def _session(self) -> Iterator[sqlite3.Connection]:
+        """事务上下文：正常提交、异常回滚，并始终关闭连接释放文件句柄.
+
+        sqlite3.Connection 自身的 `with` 只管理事务、不关闭连接，
+        在 Windows 上会因句柄未释放而锁住 archive.db（WAL/临时目录清理失败）。
+        """
+        con = self._connect()
+        try:
+            with con:
+                yield con
+        finally:
+            con.close()
+
     def _init_schema(self) -> None:
-        with self._connect() as con:
+        with self._session() as con:
             con.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS zstd_dicts (
@@ -94,7 +109,7 @@ class ArchiveStore:
             )
 
     def _load_active_codec(self) -> CompressionCodec:
-        with self._connect() as con:
+        with self._session() as con:
             row = con.execute(
                 "SELECT dict_id, dict_blob FROM zstd_dicts ORDER BY dict_id DESC LIMIT 1;"
             ).fetchone()
@@ -113,7 +128,7 @@ class ArchiveStore:
             return None
         if dict_id in self._dict_cache:
             return self._dict_cache[dict_id]
-        with self._connect() as con:
+        with self._session() as con:
             row = con.execute(
                 "SELECT dict_blob FROM zstd_dicts WHERE dict_id = ?;",
                 (dict_id,),
@@ -156,7 +171,7 @@ class ArchiveStore:
 
         effective_raw = max(session.raw_bytes, total_msg_raw)
 
-        with self._connect() as con:
+        with self._session() as con:
             old_ids = [
                 r[0]
                 for r in con.execute(
@@ -213,7 +228,7 @@ class ArchiveStore:
         return effective_raw, total_msg_comp
 
     def get_sync_state(self, source_path: str) -> Optional[Dict[str, Any]]:
-        with self._connect() as con:
+        with self._session() as con:
             row = con.execute(
                 "SELECT * FROM sync_state WHERE source_path = ?;", (source_path,)
             ).fetchone()
@@ -229,7 +244,7 @@ class ArchiveStore:
         session_count: int,
         content_hash: Optional[str] = None,
     ) -> None:
-        with self._connect() as con:
+        with self._session() as con:
             con.execute(
                 """
                 INSERT OR REPLACE INTO sync_state (
@@ -241,7 +256,7 @@ class ArchiveStore:
             )
 
     def get_stats(self) -> Dict[str, Any]:
-        with self._connect() as con:
+        with self._session() as con:
             row = con.execute(
                 """
                 SELECT
@@ -282,7 +297,7 @@ class ArchiveStore:
         }
 
     def read_session_messages(self, session_id: str) -> List[MessageRecord]:
-        with self._connect() as con:
+        with self._session() as con:
             rows = con.execute(
                 """
                 SELECT seq, role, timestamp, content_blob, codec, dict_id, metadata_json

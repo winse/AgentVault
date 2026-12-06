@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 from .models import DiffItem, DiffReport
 
@@ -23,8 +24,22 @@ class DiffStore:
         con.row_factory = sqlite3.Row
         return con
 
+    @contextmanager
+    def _session(self) -> Iterator[sqlite3.Connection]:
+        """事务上下文：正常提交、异常回滚，并始终关闭连接释放文件句柄.
+
+        sqlite3.Connection 自身的 `with` 只管理事务、不关闭连接，
+        在 Windows 上会因句柄未释放而锁住 operations.db（导致清理失败）。
+        """
+        con = self._connect()
+        try:
+            with con:
+                yield con
+        finally:
+            con.close()
+
     def _init_schema(self) -> None:
-        with self._connect() as con:
+        with self._session() as con:
             con.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS operations (
@@ -46,7 +61,7 @@ class DiffStore:
             )
 
     def save_report(self, report: DiffReport) -> None:
-        with self._connect() as con:
+        with self._session() as con:
             con.execute(
                 """
                 INSERT OR REPLACE INTO operations (
@@ -73,7 +88,7 @@ class DiffStore:
             )
 
     def get_report(self, operation_id: str) -> Optional[DiffReport]:
-        with self._connect() as con:
+        with self._session() as con:
             row = con.execute(
                 "SELECT report_json FROM operations WHERE operation_id = ?;",
                 (operation_id,),
@@ -83,7 +98,7 @@ class DiffStore:
         return self._from_dict(json.loads(row["report_json"]))
 
     def list_reports(self, limit: int = 50) -> List[Dict[str, Any]]:
-        with self._connect() as con:
+        with self._session() as con:
             rows = con.execute(
                 "SELECT report_json FROM operations ORDER BY created_at DESC LIMIT ?;",
                 (limit,),

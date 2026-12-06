@@ -53,7 +53,7 @@ class ArchiveSearchEngine:
             params.append(date_to)
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self.store._connect() as con:
+        with self.store._session() as con:
             total = int(
                 con.execute(f"SELECT COUNT(*) FROM sessions {where_sql};", params).fetchone()[0]
             )
@@ -118,7 +118,7 @@ class ArchiveSearchEngine:
             else "substr(messages_fts.content, 1, 240)"
         )
 
-        with self.store._connect() as con:
+        with self.store._session() as con:
             total = int(
                 con.execute(
                     f"""
@@ -178,7 +178,7 @@ class ArchiveSearchEngine:
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 
         matched: List[Dict[str, Any]] = []
-        with self.store._connect() as con:
+        with self.store._session() as con:
             rows = con.execute(
                 f"""
                 SELECT m.id AS message_id, m.session_id, m.tool_id, m.seq, m.role, m.timestamp,
@@ -227,7 +227,7 @@ class ArchiveSearchEngine:
         }
 
     def get_session_detail(self, session_id: str) -> Optional[Dict[str, Any]]:
-        with self.store._connect() as con:
+        with self.store._session() as con:
             row = con.execute(
                 "SELECT * FROM sessions WHERE session_id = ?;", (session_id,)
             ).fetchone()
