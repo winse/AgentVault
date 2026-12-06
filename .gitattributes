@@ -1,0 +1,6 @@
+# Windows 批处理与 PowerShell 脚本必须使用 CRLF：
+# cmd.exe 按 CRLF 解析批处理，LF-only 会导致 `^` 续行失效、`>nul` 被截断
+# （表现为 "'l' 不是内部或外部命令" 以及中文按 GBK 误读成乱码）。
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
